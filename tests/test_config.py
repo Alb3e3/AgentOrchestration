@@ -10,6 +10,28 @@ class TestConfig:
         assert config.get("app.name") == "test"
         assert config.get("app.port") == 8080
 
+    @pytest.mark.parametrize("contents", ["[]", '"not-an-object"', "42"])
+    def test_load_rejects_non_object_root(self, tmp_path, contents):
+        config_file = tmp_path / "config.json"
+        config_file.write_text(contents)
+
+        config = Config()
+
+        with pytest.raises(ValueError, match="root must be a JSON object"):
+            config.load(str(config_file))
+
+    def test_invalid_load_preserves_existing_config(self, tmp_path):
+        config = Config()
+        config.set("app.name", "existing")
+
+        config_file = tmp_path / "invalid.json"
+        config_file.write_text("[]")
+
+        with pytest.raises(ValueError, match="root must be a JSON object"):
+            config.load(str(config_file))
+
+        assert config.get("app.name") == "existing"
+
     def test_default_value(self):
         config = Config()
         assert config.get("nonexistent.key", "default") == "default"
