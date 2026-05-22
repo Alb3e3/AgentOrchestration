@@ -1,9 +1,8 @@
 """Task Scheduler — Priority-based task queuing and dispatch."""
 
-import asyncio
 import heapq
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 
@@ -16,8 +15,31 @@ class PriorityQueue:
         heapq.heappush(self._queue, (-priority, self._counter, item))
         self._counter += 1
 
-    def pop(self) -> Optional[Any]:
+    def pop(
+        self,
+        predicate: Optional[Callable[[Any], bool]] = None,
+    ) -> Optional[Any]:
         if self._queue:
+            if predicate is not None:
+                best_index = None
+                best_entry = None
+                for index, entry in enumerate(self._queue):
+                    if predicate(entry[2]) and (
+                        best_entry is None or entry < best_entry
+                    ):
+                        best_index = index
+                        best_entry = entry
+
+                if best_index is None:
+                    return None
+
+                item = self._queue[best_index][2]
+                last_entry = self._queue.pop()
+                if best_index < len(self._queue):
+                    self._queue[best_index] = last_entry
+                    heapq.heapify(self._queue)
+                return item
+
             return heapq.heappop(self._queue)[2]
         return None
 
@@ -31,30 +53,60 @@ class PriorityQueue:
 
 
 class TaskScheduler:
-    def __init__(self):
+    def __init__(
+        self,
+        fairness_budgets: Optional[Dict[str, int]] = None,
+        audit_limit: int = 100,
+    ):
         self._queues: Dict[str, PriorityQueue] = {}
         self._scheduled: Dict[str, float] = {}
         self._in_flight: Dict[str, Dict] = {}
         self._max_retries = 3
+        self._fairness_budgets = {
+            str(priority_class): max(0, int(limit))
+            for priority_class, limit in (fairness_budgets or {}).items()
+        }
+        self._fairness_audit: List[Dict[str, Any]] = []
+        self._audit_limit = max(1, int(audit_limit))
 
-    def enqueue(self, task: Dict, queue: str = "default", priority: int = 0) -> str:
+    def enqueue(
+        self,
+        task: Dict,
+        queue: str = "default",
+        priority: int = 0,
+        priority_class: Optional[str] = None,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         task["enqueued_at"] = time.time()
-        task["retries"] = 0
+        task["retries"] = task.get("retries", 0)
+        task["priority"] = priority
+        task["priority_class"] = (
+            priority_class or task.get("priority_class") or "default"
+        )
 
         if queue not in self._queues:
             self._queues[queue] = PriorityQueue()
         self._queues[queue].push(task, priority)
         return task_id
 
-    def schedule(self, task: Dict, delay: float, queue: str = "default", priority: int = 0) -> str:
+    def schedule(
+        self,
+        task: Dict,
+        delay: float,
+        queue: str = "default",
+        priority: int = 0,
+    ) -> str:
         task_id = str(uuid4())
         task["id"] = task_id
         self._scheduled[task_id] = time.time() + delay
         return task_id
 
-    async def dequeue(self, queue: str = "default", timeout: float = 1.0) -> Optional[Dict]:
+    async def dequeue(
+        self,
+        queue: str = "default",
+        timeout: float = 1.0,
+    ) -> Optional[Dict]:
         now = time.time()
         expired = [tid for tid, t in self._scheduled.items() if t <= now]
         for tid in expired:
@@ -63,10 +115,20 @@ class TaskScheduler:
                 self.enqueue(task, queue)
 
         if queue in self._queues and len(self._queues[queue]) > 0:
-            task = self._queues[queue].pop()
+            task = self._queues[queue].pop(self._can_dispatch)
             if task:
                 self._in_flight[task["id"]] = task
+                self._record_fairness_decision("dispatched", task, queue)
                 return task
+
+            blocked = self._queues[queue].peek()
+            if blocked:
+                self._record_fairness_decision(
+                    "deferred",
+                    blocked,
+                    queue,
+                    reason="priority_class_budget_exhausted",
+                )
         return None
 
     def complete(self, task_id: str) -> bool:
@@ -77,9 +139,56 @@ class TaskScheduler:
         if task:
             task["retries"] += 1
             if task["retries"] < self._max_retries:
-                self.enqueue(task, queue, priority=task.get("priority", 0))
+                self.enqueue(
+                    task,
+                    queue,
+                    priority=task.get("priority", 0),
+                    priority_class=task.get("priority_class", "default"),
+                )
                 return True
         return False
+
+    def audit_records(self) -> List[Dict[str, Any]]:
+        return [record.copy() for record in self._fairness_audit]
+
+    def _can_dispatch(self, task: Dict) -> bool:
+        priority_class = task.get("priority_class", "default")
+        budget = self._fairness_budgets.get(priority_class)
+        if budget is None:
+            return True
+        return self._in_flight_count(priority_class) < budget
+
+    def _in_flight_count(self, priority_class: str) -> int:
+        return sum(
+            1
+            for task in self._in_flight.values()
+            if task.get("priority_class", "default") == priority_class
+        )
+
+    def _record_fairness_decision(
+        self,
+        decision: str,
+        task: Dict,
+        queue: str,
+        reason: Optional[str] = None,
+    ) -> None:
+        priority_class = task.get("priority_class", "default")
+        self._fairness_audit.append(
+            {
+                "timestamp": time.time(),
+                "decision": decision,
+                "reason": reason,
+                "task_id": task.get("id"),
+                "queue": queue,
+                "priority": task.get("priority", 0),
+                "priority_class": priority_class,
+                "in_flight": self._in_flight_count(priority_class),
+                "budget": self._fairness_budgets.get(priority_class),
+            }
+        )
+        if len(self._fairness_audit) > self._audit_limit:
+            overflow = len(self._fairness_audit) - self._audit_limit
+            del self._fairness_audit[:overflow]
 
 # 2019-04-25T08:37:12 update
 

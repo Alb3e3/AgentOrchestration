@@ -1,4 +1,4 @@
-import pytest
+import asyncio
 from src.orchestrator.scheduler import TaskScheduler
 
 
@@ -12,7 +12,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,21 +19,80 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
+
+    def test_priority_classes_have_independent_fairness_budgets(self):
+        scheduler = TaskScheduler(fairness_budgets={"default": 1, "urgent": 1})
+        scheduler.enqueue(
+            {"type": "default-running"},
+            priority=100,
+            priority_class="default",
+        )
+        scheduler.enqueue(
+            {"type": "default-waiting"},
+            priority=90,
+            priority_class="default",
+        )
+        scheduler.enqueue(
+            {"type": "urgent"},
+            priority=1,
+            priority_class="urgent",
+        )
+
+        first = asyncio.run(scheduler.dequeue())
+        second = asyncio.run(scheduler.dequeue())
+
+        assert first["type"] == "default-running"
+        assert second["type"] == "urgent"
+        assert asyncio.run(scheduler.dequeue()) is None
+
+        assert scheduler.complete(first["id"])
+        third = asyncio.run(scheduler.dequeue())
+        assert third["type"] == "default-waiting"
+
+    def test_dequeue_records_sanitized_deferred_budget_decision(self):
+        scheduler = TaskScheduler(fairness_budgets={"default": 1})
+        scheduler.enqueue(
+            {
+                "type": "default-running",
+                "payload": {"secret": "do-not-record"},
+            },
+            priority=10,
+            priority_class="default",
+        )
+        waiting_id = scheduler.enqueue(
+            {
+                "type": "default-waiting",
+                "payload": {"secret": "do-not-record"},
+            },
+            priority=9,
+            priority_class="default",
+        )
+
+        first = asyncio.run(scheduler.dequeue())
+        assert first["type"] == "default-running"
+        assert asyncio.run(scheduler.dequeue()) is None
+
+        decision = scheduler.audit_records()[-1]
+        assert decision["decision"] == "deferred"
+        assert decision["reason"] == "priority_class_budget_exhausted"
+        assert decision["task_id"] == waiting_id
+        assert decision["priority_class"] == "default"
+        assert decision["in_flight"] == 1
+        assert decision["budget"] == 1
+        assert "payload" not in decision
+        assert "do-not-record" not in repr(decision)
 
 # 2019-01-09T19:07:03 update
 
